@@ -1,0 +1,239 @@
+"""Table image + word boxes -> cell grid, using the fine-tuned Table Transformer for structure only.
+
+Text always comes from the source words (PDF text layer, or OCR), never from the model.
+  python tatr_extract.py synthetic            # held-out generated tables, exact gold
+  python tatr_extract.py real --pdf X.pdf [--ocr] [--ref digital.json] --out out.json
+"""
+import argparse, difflib, json, re, time
+
+import pymupdf
+import torch
+from PIL import Image
+from transformers import AutoImageProcessor, TableTransformerForObjectDetection
+
+TABLE, COLUMN, ROW, COLHEADER, PROJECTED, SPANNING = range(6)
+CANVAS = 1008
+
+
+class Extractor:
+    def __init__(self, path, device):
+        self.proc = AutoImageProcessor.from_pretrained(path)
+        self.model = TableTransformerForObjectDetection.from_pretrained(path).to(device).eval()
+        self.device = device
+        self.line_rows = True
+
+    def boxes(self, img, thr=0.5):
+        px = self.proc(images=img, return_tensors="pt")["pixel_values"]
+        h, w = px.shape[2:]
+        canvas = torch.zeros(1, 3, CANVAS, CANVAS); canvas[:, :, :h, :w] = px      # same framing as in training
+        mask = torch.zeros(1, CANVAS, CANVAS, dtype=torch.long); mask[:, :h, :w] = 1
+        with torch.no_grad():
+            out = self.model(pixel_values=canvas.to(self.device), pixel_mask=mask.to(self.device))
+        size = (CANVAS * img.height / h, CANVAS * img.width / w)
+        r = self.proc.post_process_object_detection(out, threshold=thr, target_sizes=[size])[0]
+        return [(int(c), float(s), [float(v) for v in b]) for s, c, b in zip(r["scores"], r["labels"], r["boxes"])]
+
+    def grid(self, img, words):
+        """words: [text, x0, y0, x1, y1] in image pixels. Returns (header names, body rows)."""
+        det = self.boxes(img)
+        rows = nms([d for d in det if d[0] == ROW], 1)
+        cols = nms([d for d in det if d[0] == COLUMN], 0)
+        if self.line_rows and words:      # rows are the text lines themselves; the model only supplies columns/header
+            rows = text_lines(words)
+        if not rows or not cols:
+            return [], []
+        heads = [d[2] for d in det if d[0] == COLHEADER]
+        spans = [d[2] for d in det if d[0] == SPANNING]
+        cells = [[[] for _ in cols] for _ in rows]
+        is_head = [any(h[1] <= (r[1] + r[3]) / 2 <= h[3] for h in heads) for r in rows]
+        for w in words:
+            cx, cy = (w[1] + w[3]) / 2, (w[2] + w[4]) / 2
+            i, j = nearest(rows, cy, 1), nearest(cols, cx, 0)
+            targets = [j]
+            if is_head[i]:      # a group label belongs to every column its spanning cell covers
+                for s in spans:
+                    if s[0] <= cx <= s[2] and s[1] <= cy <= s[3]:
+                        targets = [k for k, c in enumerate(cols) if s[0] <= (c[0] + c[2]) / 2 <= s[2]] or [j]
+            for k in targets:
+                cells[i][k].append(w)
+        text = [[join(c) for c in r] for r in cells]
+        header = [" ".join(t[k] for t, h in zip(text, is_head) if h and t[k]) for k in range(len(cols))]
+        body = [i for i in range(len(rows)) if not is_head[i] and any(text[i])]
+        return header, merge_wrapped([text[i] for i in body], [[w for c in cells[i] for w in c] for i in body])
+
+
+def merge_wrapped(text, words):
+    """Join the second line of a wrapped label: only column 0 filled, tight under a row that has values, and not a
+    section heading (a heading is followed by rows indented further than itself)."""
+    out, last = [], []
+    for i, (t, ws) in enumerate(zip(text, words)):
+        if out and t[0] and not any(t[1:]) and any(out[-1][1:]):
+            h = max(w[4] - w[2] for w in ws)
+            tight = min(w[2] for w in ws) - max(w[4] for w in last) < 0.45 * h
+            x = min(w[1] for w in ws)
+            heading = i + 1 < len(words) and any(text[i + 1][1:]) and min(w[1] for w in words[i + 1]) > x + 0.5 * h \
+                and min(w[1] for w in last) <= x + 0.5 * h
+            if tight and not heading:
+                out[-1][0] += " " + t[0]
+                last = ws
+                continue
+        out.append(list(t))
+        last = ws
+    return out
+
+
+def text_lines(words):
+    h = sorted(w[4] - w[2] for w in words)[len(words) // 2]
+    lines = []
+    for w in sorted(words, key=lambda w: (w[2] + w[4]) / 2):
+        c = (w[2] + w[4]) / 2
+        if lines and c - lines[-1][0] < 0.5 * h:
+            lines[-1][1].append(w)
+        else:
+            lines.append([c, [w]])
+    return [[0, min(w[2] for w in ws), 0, max(w[4] for w in ws)] for _, ws in lines]
+
+
+def nms(det, axis):
+    """Keep the best-scoring of rows (axis=1) or columns (axis=0) that cover each other by more than half."""
+    kept = []
+    for _, s, b in sorted(det, key=lambda d: -d[1]):
+        a0, a1 = b[axis], b[axis + 2]
+        if all(max(0, min(a1, k[axis + 2]) - max(a0, k[axis])) < 0.5 * min(a1 - a0, k[axis + 2] - k[axis]) for k in kept):
+            kept.append(b)
+    return sorted(kept, key=lambda b: b[axis])
+
+
+def nearest(boxes, p, axis):
+    return min(range(len(boxes)), key=lambda k: (max(boxes[k][axis] - p, p - boxes[k][axis + 2], 0),
+                                                  abs((boxes[k][axis] + boxes[k][axis + 2]) / 2 - p)))
+
+
+def join(ws):
+    if not ws:
+        return ""
+    h = max(w[4] - w[2] for w in ws)
+    lines = []
+    for w in sorted(ws, key=lambda w: (w[2], w[1])):
+        if lines and abs(w[2] - lines[-1][0][2]) < 0.6 * h:
+            lines[-1].append(w)
+        else:
+            lines.append([w])
+    return " ".join(w[0] for l in lines for w in sorted(l, key=lambda w: w[1]))
+
+
+def key(s):
+    return re.sub(r"\s+", "", s)
+
+
+def compare(gold, pred):
+    """Cells in the right row and column. Rows are aligned first so one extra row is not counted twice."""
+    g = [tuple(key(c) for c in r) for r in gold]
+    p = [tuple(key(c) for c in r) for r in pred]
+    sm = difflib.SequenceMatcher(None, ["|".join(r) for r in g], ["|".join(r) for r in p], autojunk=False)
+    right = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        for a, b in zip(g[i1:i2], p[j1:j2]):
+            if len(a) == len(b):
+                right += sum(x == y for x, y in zip(a, b))
+    return right, sum(map(len, g)), sum(map(len, p))
+
+
+def md_rows(md):
+    lines = [l for l in md.splitlines() if l.startswith("|")]
+    return [[c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", l.strip()[1:-1])] for l in lines[2:]]
+
+
+def to_md(header, rows):
+    return "\n".join(["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)] +
+                     ["| " + " | ".join(c.replace("|", "\\|") for c in r) + " |" for r in rows])
+
+
+# ------------------------------------------------------------------------- inputs
+def synthetic(ex, data):
+    from train_structure import load
+    _, test = load(data)
+    tot = [0, 0, 0]; exact = ncol = nrow = 0; secs = 0
+    by = {}
+    for r in test:
+        img = Image.open(f"{data}/{r['image']}").convert("RGB")
+        t = time.time(); header, rows = ex.grid(img, r["words"]); secs += time.time() - t
+        gold = r["grid"][1:]
+        c = compare(gold, rows)
+        tot = [a + b for a, b in zip(tot, c)]
+        ok = c[0] == c[1] == c[2]
+        exact += ok; ncol += len(header) == len(r["grid"][0]); nrow += len(rows) == len(gold)
+        k = r["kind"] + ("/scan" if r["scanned"] else "/clean")
+        by.setdefault(k, []).append(ok)
+    n = len(test)
+    print(f"tables={n} cell_recall={tot[0] / tot[1]:.4f} cell_precision={tot[0] / max(tot[2], 1):.4f} "
+          f"exact_table={exact / n:.3f} column_count_ok={ncol / n:.3f} row_count_ok={nrow / n:.3f} sec/table={secs / n:.2f}")
+    print("exact_table by kind:", {k: round(sum(v) / len(v), 2) for k, v in sorted(by.items())})
+
+
+def page_words(page, dpi, ocr):
+    """Table crop and its words in crop pixels. The table area comes from the line-role rules of digital_path."""
+    import pickle
+    import numpy as np
+    import digital_path as d
+    pdf = pymupdf.open(); pdf.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+    tmp = pdf[0]
+    if tmp.rotation:
+        tmp.remove_rotation()
+    pix = tmp.get_pixmap(dpi=dpi)
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    z = dpi / 72
+    clf = pickle.load(open("digital_model.pkl", "rb"))
+    items = d.doc_features(page.parent.name)[page.number]
+    pred = clf.predict(np.array([i["f"] for i in items["items"]], float))
+    roles = {n: [i for i, p in zip(items["items"], pred) if d.ROLES[p] == n] for n in d.ROLES}
+    if not roles["caption"]:
+        roles = d.listing_roles(items["items"], items["W"])
+    cap = " ".join(i["text"].strip() for l in d.cluster_lines(roles["caption"]) for i in l["items"])
+    t = roles["table"]
+    area = [min(i["x0"] for i in t) * z - 10, min(i["y0"] for i in t) * z - 8,
+            max(i["x1"] for i in t) * z + 10, max(i["y1"] for i in t) * z + 8]
+    crop = img.crop([int(v) for v in area])
+    if ocr:   # pretend there is no text layer: words come from the picture only
+        from rapidocr_onnxruntime import RapidOCR
+        result, _ = RapidOCR()(np.array(crop), return_word_box=False)
+        words = [[txt, min(p[0] for p in box), min(p[1] for p in box), max(p[0] for p in box),
+                  max(p[1] for p in box)] for box, txt, _ in result or []]
+    else:
+        words = [[w[4], w[0] * z - int(area[0]), w[1] * z - int(area[1]), w[2] * z - int(area[0]),
+                  w[3] * z - int(area[1])] for w in tmp.get_text("words")]
+        words = [w for w in words if 0 <= (w[1] + w[3]) / 2 <= crop.width and 0 <= (w[2] + w[4]) / 2 <= crop.height]
+    return cap, crop, words
+
+
+def real(ex, a):
+    doc = pymupdf.open(a.pdf)
+    res, t = {}, time.time()
+    for page in doc:
+        cap, img, words = page_words(page, 150, a.ocr)
+        header, rows = ex.grid(img, words)
+        r = res.setdefault(cap, dict(header=header, rows=[]))
+        r["rows"] += rows
+    secs = (time.time() - t) / doc.page_count
+    json.dump({k: to_md(v["header"], v["rows"]) for k, v in res.items()}, open(a.out, "w"), indent=1, ensure_ascii=False)
+    line = f"pages={doc.page_count} sec/page={secs:.2f}"
+    if a.ref:
+        gold = [r for v in json.load(open(a.ref)).values() for r in md_rows(v)]
+        pred = [r for v in res.values() for r in v["rows"]]
+        gold = [r for r in gold if any(r)]
+        right, ng, np_ = compare(gold, pred)
+        line += f" cell_recall={right / ng:.3f} cell_precision={right / max(np_, 1):.3f} rows gold/pred={len(gold)}/{len(pred)}"
+    print(line)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["synthetic", "real"])
+    ap.add_argument("--model", default="../models/tatr-tfl")
+    ap.add_argument("--data", default="../tfl_struct")
+    ap.add_argument("--pdf"); ap.add_argument("--ref"); ap.add_argument("--out", default="tatr.json")
+    ap.add_argument("--ocr", action="store_true")
+    ap.add_argument("--device", default="cpu")
+    a = ap.parse_args()
+    ex = Extractor(a.model, a.device)
+    synthetic(ex, a.data) if a.cmd == "synthetic" else real(ex, a)

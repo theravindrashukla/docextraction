@@ -1,0 +1,29 @@
+# whitelist: ignore everything, allow only the code and docs
+/*
+!/.gitignore
+!/docextract/
+!/tfl_generator/
+!/STATUS.md
+!/PLAN.md
+!/CHECKPOINT.md
+!/HANDOFF.md
+# inside the allowed folders
+__pycache__/
+*.pyc
+/tfl_generator/*.v[0-9]*
+/tfl_generator/*.lead[0-9]*
+/tfl_generator/*.fmt[0-9]*
+/tfl_generator/*.tb[0-9]*
+/tfl_generator/*.bak
+/tfl_generator/*.before_*
+/tfl_generator/*.pre_*
+/tfl_generator/*.json
+/tfl_generator/figs*/
+/tfl_generator/*.log
+# models are on Hugging Face, not here
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+/tfl_generator/*.pkl

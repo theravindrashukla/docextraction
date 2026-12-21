@@ -1,0 +1,4 @@
+reportlab
+pymupdf
+pillow
+numpy
