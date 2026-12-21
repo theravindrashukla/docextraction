@@ -1,0 +1,15 @@
+# Tested versions (CPU). Install:  pip install -r requirements.txt   (or: pip install -e .)
+# torch: use the CPU wheel -> pip install torch --index-url https://download.pytorch.org/whl/cpu
+pymupdf>=2.2
+numpy>=2.0
+pillow>=11
+torch>=2.5
+transformers>=5.0
+timm>=1.0                       # backbone of the Table Transformer
+rapidocr-onnxruntime>=1.4       # OCR box detector (scan route)
+onnxruntime>=1.20
+opencv-python-headless>=4.10
+pypdfium2>=4.30
+scikit-learn>=1.5               # loads the shipped .pkl rule models
+# models are on Hugging Face:
+huggingface-hub>=0.25           # `hf download` for the models (optional at runtime)
